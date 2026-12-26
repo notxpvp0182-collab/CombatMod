@@ -19,21 +19,40 @@ import net.minecraft.text.Text;
 import net.minecraft.util.math.MathHelper;
 import org.lwjgl.glfw.GLFW;
 
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.stream.Collectors;
 
+/** Premium rounded Click GUI: animated switches, glowing sliders, soft shadow, footer tooltips. */
 public class CombatClickGuiScreen extends Screen {
-    private static final int COL_BG_WINDOW = 0xF2121317;
-    private static final int COL_BG_SIDEBAR = 0xF5181A20;
-    private static final int COL_BG_PANEL = 0xF21A1D24;
-    private static final int COL_BG_CARD = 0xFF222630;
-    private static final int COL_BG_CARD_HOVER = 0xFF2A2F3B;
-    private static final int COL_ACCENT_GREEN = 0xFF39C272;
-    private static final int COL_ACCENT_RED = 0xFFE04646;
-    private static final int COL_TEXT_PRIMARY = 0xFFF0F2F5;
-    private static final int COL_TEXT_MUTED = 0xFF9AA0AC;
-    private static final int COL_BORDER = 0xFF2E3340;
+    // ---- palette ----
+    private static final int COL_DIM = 0x88050609;
+    private static final int COL_BORDER = 0xFF2A2D3E;
+    private static final int COL_BG = 0xF50E0F16;
+    private static final int COL_HEADER = 0xFF141623;
+    private static final int COL_PANEL = 0xFF121320;
+    private static final int COL_CARD = 0xFF1A1C2B;
+    private static final int COL_CARD_HOVER = 0xFF23263A;
+    private static final int COL_CHIP = 0xFF0E0F18;
+    private static final int COL_ACCENT = 0xFF8B5CF6;
+    private static final int COL_ACCENT_2 = 0xFF22D3EE;
+    private static final int COL_DANGER = 0xFFEF4466;
+    private static final int COL_OFF = 0xFF3A3E55;
+    private static final int COL_TEXT = 0xFFF1F3FA;
+    private static final int COL_MUTED = 0xFF8D93AD;
+
+    // ---- layout ----
+    private static final int HEADER_H = 34;
+    private static final int FOOTER_H = 16;
+    private static final int SIDEBAR_W = 100;
+    private static final int MOD_H = 34;
+    private static final int MOD_STEP = 40;
+    private static final int SETTINGS_LIST_W = 170;
+    private static final int SEARCH_W = 150;
+    private static final int GUI_KEY_W = 96;
+    private static final int RESET_W = 66;
 
     private Category selectedCategory = Category.COMBAT;
     private Module selectedModuleForSettings = null;
@@ -52,8 +71,17 @@ public class CombatClickGuiScreen extends Screen {
     private boolean listeningForGuiKey = false;
 
     private double settingsScrollOffset = 0.0;
+    private double settingsScrollTarget = 0.0;
     private int maxSettingsScroll = 0;
-    private float openAnimationProgress = 0.0f;
+
+    private float openProgress = 0.0f;
+    private float alphaMul = 1.0f;
+    private long lastNanos = 0L;
+    private String footerText = "";
+
+    private final Map<Object, Float> hoverAnim = new IdentityHashMap<>();
+    private final Map<Object, Float> toggleAnim = new IdentityHashMap<>();
+    private final Map<Object, Float> sliderAnim = new IdentityHashMap<>();
 
     public CombatClickGuiScreen() {
         super(Text.literal("Combat Click GUI"));
@@ -62,7 +90,8 @@ public class CombatClickGuiScreen extends Screen {
     @Override
     protected void init() {
         super.init();
-        openAnimationProgress = 0.25f;
+        openProgress = 0.0f;
+        lastNanos = 0L;
     }
 
     @Override
@@ -80,12 +109,14 @@ public class CombatClickGuiScreen extends Screen {
         CombatModClient.getInstance().getConfigManager().save();
     }
 
+    // ---------------------------------------------------------------- geometry
+
     private int getWindowWidth() {
-        return Math.min(500, this.width - 24);
+        return Math.min(540, this.width - 24);
     }
 
     private int getWindowHeight() {
-        return Math.min(310, this.height - 24);
+        return Math.min(340, this.height - 24);
     }
 
     private int getWindowX() {
@@ -94,6 +125,14 @@ public class CombatClickGuiScreen extends Screen {
 
     private int getWindowY() {
         return (this.height - getWindowHeight()) / 2;
+    }
+
+    private int modListWidth(int winW) {
+        return selectedModuleForSettings == null ? (winW - SIDEBAR_W - 18) : SETTINGS_LIST_W;
+    }
+
+    private int rowHeight(Setting<?> s) {
+        return (s instanceof DoubleSetting) ? 34 : 26;
     }
 
     private List<Module> getFilteredModules() {
@@ -106,204 +145,273 @@ public class CombatClickGuiScreen extends Screen {
                 .collect(Collectors.toList());
     }
 
+    // ---------------------------------------------------------------- animation helpers
+
+    private float anim(Map<Object, Float> map, Object key, float target, float dt, float speed) {
+        float cur = map.getOrDefault(key, target);
+        cur += (target - cur) * (1.0f - (float) Math.exp(-dt * speed));
+        if (Math.abs(target - cur) < 0.002f) {
+            cur = target;
+        }
+        map.put(key, cur);
+        return cur;
+    }
+
+    private int a(int color) {
+        return UiDraw.alpha(color, alphaMul);
+    }
+
+    private void text(DrawContext ctx, String s, int x, int y, int color) {
+        ctx.drawTextWithShadow(this.textRenderer, s, x, y, a(color));
+    }
+
+    private void switchPill(DrawContext ctx, int x, int y, int w, int h, float t) {
+        UiDraw.rr(ctx, x, y, w, h, h / 2, a(UiDraw.lerp(COL_OFF, COL_ACCENT, t)));
+        int knob = h - 4;
+        int kx = x + 2 + (int) ((w - knob - 4) * t);
+        UiDraw.rr(ctx, kx, y + 2, knob, knob, knob / 2, a(UiDraw.lerp(0xFFB4B9CF, 0xFFFFFFFF, t)));
+    }
+
+    // ---------------------------------------------------------------- render
+
     @Override
     public void render(DrawContext context, int mouseX, int mouseY, float delta) {
-        openAnimationProgress = MathHelper.clamp(openAnimationProgress + delta * 0.18f, 0.0f, 1.0f);
+        long now = System.nanoTime();
+        float dt = lastNanos == 0L ? 0.016f : Math.min(0.1f, (now - lastNanos) / 1.0e9f);
+        lastNanos = now;
+
+        openProgress = Math.min(1.0f, openProgress + dt * 5.0f);
+        float ease = 1.0f - (float) Math.pow(1.0f - openProgress, 3.0);
+        alphaMul = Math.max(0.05f, ease);
+
+        settingsScrollOffset += (settingsScrollTarget - settingsScrollOffset) * (1.0f - (float) Math.exp(-dt * 18.0f));
+
+        footerText = "Left-click: toggle   |   Right-click: settings";
 
         int winW = getWindowWidth();
-        int winH = (int) (getWindowHeight() * (0.85f + 0.15f * openAnimationProgress));
+        int fullH = getWindowHeight();
+        int winH = (int) (fullH * (0.92f + 0.08f * ease));
         int winX = getWindowX();
-        int winY = getWindowY();
+        int winY = (this.height - winH) / 2;
 
-        context.fill(winX - 1, winY - 1, winX + winW + 1, winY + winH + 1, COL_BORDER);
-        context.fill(winX, winY, winX + winW, winY + winH, COL_BG_WINDOW);
-        context.fill(winX, winY, winX + winW, winY + 2, COL_ACCENT_RED);
+        context.fill(0, 0, this.width, this.height, a(COL_DIM));
 
-        // Header
-        context.fill(winX, winY + 2, winX + winW, winY + 30, COL_BG_SIDEBAR);
-        context.drawTextWithShadow(this.textRenderer, "COMBAT CLIENT", winX + 10, winY + 11, COL_TEXT_PRIMARY);
+        // shadow + frame
+        UiDraw.shadow(context, winX, winY, winW, winH, 10, 8, 0.55f * alphaMul);
+        UiDraw.rr(context, winX - 1, winY - 1, winW + 2, winH + 2, 11, a(COL_BORDER));
+        UiDraw.rr(context, winX, winY, winW, winH, 10, a(COL_BG));
 
-        // Search box
-        int searchX = winX + 115;
-        int searchY = winY + 7;
-        int searchW = 165;
-        int searchH = 18;
-        int searchBorder = searchFocused ? COL_ACCENT_GREEN : COL_BORDER;
-        context.fill(searchX - 1, searchY - 1, searchX + searchW + 1, searchY + searchH + 1, searchBorder);
-        context.fill(searchX, searchY, searchX + searchW, searchY + searchH, COL_BG_CARD);
+        // ---- header
+        UiDraw.rr(context, winX, winY, winW, HEADER_H, 10, a(COL_HEADER));
+        context.fill(winX, winY + HEADER_H - 10, winX + winW, winY + HEADER_H, a(COL_HEADER));
+        UiDraw.gradH(context, winX + 10, winY + HEADER_H - 1, winW - 20, 1, a(COL_ACCENT), a(COL_ACCENT_2));
+
+        text(context, "COMBAT", winX + 12, winY + 13, COL_ACCENT_2);
+        text(context, "CLIENT", winX + 12 + this.textRenderer.getWidth("COMBAT "), winY + 13, COL_TEXT);
+
+        int searchX = winX + 112;
+        int searchY = winY + 8;
+        UiDraw.rrBorder(context, searchX, searchY, SEARCH_W, 18, 6, a(COL_CHIP),
+                a(searchFocused ? COL_ACCENT : COL_BORDER));
         String displaySearch = searchQuery.isEmpty() && !searchFocused
                 ? "Search modules..."
                 : searchQuery + (searchFocused && (System.currentTimeMillis() / 500) % 2 == 0 ? "_" : "");
-        int searchTextColor = searchQuery.isEmpty() && !searchFocused ? COL_TEXT_MUTED : COL_TEXT_PRIMARY;
-        context.drawTextWithShadow(this.textRenderer, displaySearch, searchX + 6, searchY + 5, searchTextColor);
+        text(context, displaySearch, searchX + 7, searchY + 5,
+                searchQuery.isEmpty() && !searchFocused ? COL_MUTED : COL_TEXT);
 
-        // GUI Keybind button
-        int guiKeyBtnW = 96;
-        int guiKeyBtnX = winX + winW - guiKeyBtnW - 82;
-        int guiKeyBtnY = winY + 7;
-        boolean hoverGuiKey = isHovered(mouseX, mouseY, guiKeyBtnX, guiKeyBtnY, guiKeyBtnW, 18);
-        context.fill(guiKeyBtnX, guiKeyBtnY, guiKeyBtnX + guiKeyBtnW, guiKeyBtnY + 18, hoverGuiKey ? COL_BG_CARD_HOVER : COL_BG_CARD);
+        int guiKeyBtnX = winX + winW - GUI_KEY_W - RESET_W - 16;
+        int guiKeyBtnY = winY + 8;
+        float gkHover = anim(hoverAnim, "guikey", isHovered(mouseX, mouseY, guiKeyBtnX, guiKeyBtnY, GUI_KEY_W, 18) ? 1 : 0, dt, 18);
+        UiDraw.rr(context, guiKeyBtnX, guiKeyBtnY, GUI_KEY_W, 18, 6, a(UiDraw.lerp(COL_CARD, COL_CARD_HOVER, gkHover)));
         String guiKeyLabel = listeningForGuiKey
                 ? "GUI Key: [...]"
                 : "GUI: " + formatKey(CombatModClient.getInstance().getConfigManager().getGuiToggleKey());
-        context.drawTextWithShadow(this.textRenderer, guiKeyLabel, guiKeyBtnX + 5, guiKeyBtnY + 5, COL_TEXT_MUTED);
+        text(context, guiKeyLabel, guiKeyBtnX + 7, guiKeyBtnY + 5, listeningForGuiKey ? COL_ACCENT_2 : COL_MUTED);
 
-        // Reset All button
-        int resetBtnW = 70;
-        int resetBtnX = winX + winW - resetBtnW - 8;
-        int resetBtnY = winY + 7;
-        boolean hoverReset = isHovered(mouseX, mouseY, resetBtnX, resetBtnY, resetBtnW, 18);
-        context.fill(resetBtnX, resetBtnY, resetBtnX + resetBtnW, resetBtnY + 18, hoverReset ? COL_ACCENT_RED : COL_BG_CARD);
-        context.drawTextWithShadow(this.textRenderer, "Reset All", resetBtnX + 11, resetBtnY + 5, COL_TEXT_PRIMARY);
+        int resetBtnX = winX + winW - RESET_W - 8;
+        int resetBtnY = winY + 8;
+        float rsHover = anim(hoverAnim, "reset", isHovered(mouseX, mouseY, resetBtnX, resetBtnY, RESET_W, 18) ? 1 : 0, dt, 18);
+        UiDraw.rr(context, resetBtnX, resetBtnY, RESET_W, 18, 6, a(UiDraw.lerp(COL_CARD, COL_DANGER, rsHover)));
+        text(context, "Reset All", resetBtnX + (RESET_W - this.textRenderer.getWidth("Reset All")) / 2, resetBtnY + 5, COL_TEXT);
 
-        // Sidebar
-        int sidebarW = 92;
-        int contentTop = winY + 31;
-        int contentBottom = winY + winH;
-        context.fill(winX, contentTop, winX + sidebarW, contentBottom, COL_BG_SIDEBAR);
+        // ---- sidebar
+        int contentTop = winY + HEADER_H + 1;
+        int contentBottom = winY + winH - FOOTER_H;
+        context.fill(winX + SIDEBAR_W, contentTop + 8, winX + SIDEBAR_W + 1, contentBottom - 8, a(COL_BORDER));
 
         int catY = contentTop + 10;
         for (Category category : Category.values()) {
             boolean active = category == selectedCategory;
-            int bg = active ? COL_BG_CARD_HOVER : COL_BG_SIDEBAR;
-            context.fill(winX + 4, catY, winX + sidebarW - 4, catY + 22, bg);
+            boolean hov = isHovered(mouseX, mouseY, winX + 8, catY, SIDEBAR_W - 16, 24);
+            float h = anim(hoverAnim, category, (active || hov) ? 1 : 0, dt, 16);
+            UiDraw.rr(context, winX + 8, catY, SIDEBAR_W - 16, 24, 7,
+                    a(UiDraw.lerp(0x00000000, active ? 0xFF262A44 : COL_CARD, h)));
             if (active) {
-                context.fill(winX + 4, catY, winX + 7, catY + 22, COL_ACCENT_RED);
+                UiDraw.rr(context, winX + 8, catY + 5, 3, 14, 2, a(COL_ACCENT));
             }
-            context.drawTextWithShadow(this.textRenderer, category.getDisplayName(), winX + 14, catY + 7,
-                    active ? COL_TEXT_PRIMARY : COL_TEXT_MUTED);
-            catY += 26;
+            text(context, category.getDisplayName(), winX + 18, catY + 8, active ? COL_TEXT : COL_MUTED);
+            catY += 28;
         }
+        text(context, "v1.1", winX + 14, contentBottom - 14, 0xFF4B5068);
 
-        // Module list
-        int modListX = winX + sidebarW + 6;
-        int modListW = selectedModuleForSettings == null ? (winW - sidebarW - 12) : 165;
+        // ---- module cards
+        int modListX = winX + SIDEBAR_W + 10;
+        int modListW = modListWidth(winW);
         int modY = contentTop + 8;
 
         for (Module module : getFilteredModules()) {
-            boolean hovered = isHovered(mouseX, mouseY, modListX, modY, modListW, 30);
+            boolean hovered = isHovered(mouseX, mouseY, modListX, modY, modListW, MOD_H);
             boolean settingsOpen = module == selectedModuleForSettings;
+            float h = anim(hoverAnim, module, (hovered || settingsOpen) ? 1 : 0, dt, 16);
+            float on = anim(toggleAnim, module, module.isEnabled() ? 1 : 0, dt, 14);
 
-            context.fill(modListX, modY, modListX + modListW, modY + 30,
-                    hovered || settingsOpen ? COL_BG_CARD_HOVER : COL_BG_CARD);
+            if (settingsOpen) {
+                UiDraw.rr(context, modListX - 1, modY - 1, modListW + 2, MOD_H + 2, 8, a(COL_ACCENT));
+            }
+            UiDraw.rr(context, modListX, modY, modListW, MOD_H, 7, a(UiDraw.lerp(COL_CARD, COL_CARD_HOVER, h)));
 
-            int statusCol = module.isEnabled() ? COL_ACCENT_GREEN : COL_ACCENT_RED;
-            context.fill(modListX, modY, modListX + 3, modY + 30, statusCol);
+            text(context, module.getName(), modListX + 10, modY + 7, UiDraw.lerp(COL_TEXT, 0xFFFFFFFF, on));
+            int descMax = modListW - 20 - 36;
+            String desc = this.textRenderer.trimToWidth(module.getDescription(), descMax);
+            text(context, desc, modListX + 10, modY + 19, COL_MUTED);
 
-            context.drawTextWithShadow(this.textRenderer, module.getName(), modListX + 8, modY + 6, COL_TEXT_PRIMARY);
-            String stateBadge = module.isEnabled() ? "ON" : "OFF";
-            int badgeW = this.textRenderer.getWidth(stateBadge);
-            context.drawTextWithShadow(this.textRenderer, stateBadge, modListX + modListW - badgeW - 6, modY + 6, statusCol);
+            switchPill(context, modListX + modListW - 34, modY + (MOD_H - 14) / 2, 26, 14, on);
 
-            String hint = settingsOpen ? "Right-click: close" : "L: Toggle | R: Settings";
-            context.drawTextWithShadow(this.textRenderer, hint, modListX + 8, modY + 18, COL_TEXT_MUTED);
-
-            modY += 35;
+            if (hovered) {
+                footerText = module.getDescription();
+            }
+            modY += MOD_STEP;
         }
 
-        // Settings panel
+        // ---- settings panel
         if (selectedModuleForSettings != null) {
-            int panelX = modListX + modListW + 6;
-            int panelW = (winX + winW) - panelX - 6;
+            int panelX = modListX + modListW + 8;
+            int panelW = (winX + winW) - panelX - 8;
             int panelTop = contentTop + 8;
             int panelBottom = contentBottom - 8;
 
-            context.fill(panelX, panelTop, panelX + panelW, panelBottom, COL_BG_PANEL);
-            context.fill(panelX, panelTop, panelX + panelW, panelTop + 22, COL_BG_CARD);
-            context.drawTextWithShadow(this.textRenderer,
-                    selectedModuleForSettings.getName() + " Settings", panelX + 8, panelTop + 7, COL_TEXT_PRIMARY);
+            UiDraw.rr(context, panelX, panelTop, panelW, panelBottom - panelTop, 8, a(COL_PANEL));
+            UiDraw.rr(context, panelX, panelTop, panelW, 24, 8, a(COL_CARD));
+            context.fill(panelX, panelTop + 12, panelX + panelW, panelTop + 24, a(COL_CARD));
+            text(context, selectedModuleForSettings.getName() + " Settings", panelX + 10, panelTop + 8, COL_TEXT);
 
-            int modResetW = 42;
-            int modResetX = panelX + panelW - modResetW - 4;
-            int modResetY = panelTop + 3;
-            boolean hoverModReset = isHovered(mouseX, mouseY, modResetX, modResetY, modResetW, 16);
-            context.fill(modResetX, modResetY, modResetX + modResetW, modResetY + 16,
-                    hoverModReset ? COL_ACCENT_RED : COL_BG_WINDOW);
-            context.drawTextWithShadow(this.textRenderer, "Reset", modResetX + 7, modResetY + 4, COL_TEXT_PRIMARY);
+            int modResetW = 44;
+            int modResetX = panelX + panelW - modResetW - 5;
+            int modResetY = panelTop + 4;
+            float mr = anim(hoverAnim, "modreset", isHovered(mouseX, mouseY, modResetX, modResetY, modResetW, 16) ? 1 : 0, dt, 18);
+            UiDraw.rr(context, modResetX, modResetY, modResetW, 16, 5, a(UiDraw.lerp(COL_CHIP, COL_DANGER, mr)));
+            text(context, "Reset", modResetX + (modResetW - this.textRenderer.getWidth("Reset")) / 2, modResetY + 4, COL_TEXT);
 
-            int scissorTop = panelTop + 24;
+            int scissorTop = panelTop + 28;
             int scissorBottom = panelBottom - 4;
             context.enableScissor(panelX, scissorTop, panelX + panelW, scissorBottom);
 
-            int settingY = scissorTop + 4 - (int) settingsScrollOffset;
+            int settingY = scissorTop + 2 - (int) settingsScrollOffset;
             int contentHeight = 0;
+            int ctrlX = panelX + 8;
+            int ctrlW = panelW - 20;
 
             for (Setting<?> setting : selectedModuleForSettings.getSettings()) {
-                int rowHeight = renderSettingControl(context, setting, panelX + 6, settingY, panelW - 14, mouseX, mouseY);
-                settingY += rowHeight + 5;
-                contentHeight += rowHeight + 5;
+                int rowH = rowHeight(setting);
+                renderSettingControl(context, setting, ctrlX, settingY, ctrlW, rowH, mouseX, mouseY, dt,
+                        scissorTop, scissorBottom);
+                settingY += rowH + 5;
+                contentHeight += rowH + 5;
             }
 
             int visibleHeight = scissorBottom - scissorTop;
-            maxSettingsScroll = Math.max(0, contentHeight - visibleHeight + 10);
+            maxSettingsScroll = Math.max(0, contentHeight - visibleHeight + 6);
+            settingsScrollTarget = MathHelper.clamp(settingsScrollTarget, 0.0, maxSettingsScroll);
             settingsScrollOffset = MathHelper.clamp(settingsScrollOffset, 0.0, maxSettingsScroll);
 
             context.disableScissor();
 
             if (maxSettingsScroll > 0) {
                 int trackH = scissorBottom - scissorTop;
-                int thumbH = Math.max(18, (int) ((double) visibleHeight / (contentHeight + 10) * trackH));
+                int thumbH = Math.max(18, (int) ((double) visibleHeight / (contentHeight + 6) * trackH));
                 int thumbY = scissorTop + (int) ((settingsScrollOffset / maxSettingsScroll) * (trackH - thumbH));
-                context.fill(panelX + panelW - 3, scissorTop, panelX + panelW - 1, scissorBottom, 0xFF14161B);
-                context.fill(panelX + panelW - 3, thumbY, panelX + panelW - 1, thumbY + thumbH, COL_ACCENT_GREEN);
+                UiDraw.rr(context, panelX + panelW - 6, scissorTop, 3, trackH, 1, a(0xFF1A1C2B));
+                UiDraw.rr(context, panelX + panelW - 6, thumbY, 3, thumbH, 1, a(COL_ACCENT));
             }
         }
+
+        // ---- footer
+        context.fill(winX + 10, contentBottom, winX + winW - 10, contentBottom + 1, a(COL_BORDER));
+        String footer = this.textRenderer.trimToWidth(footerText, winW - 24);
+        text(context, footer, winX + 12, contentBottom + 5, COL_MUTED);
     }
 
-    private int renderSettingControl(DrawContext context, Setting<?> setting, int x, int y, int width, int mouseX, int mouseY) {
-        if (setting instanceof BooleanSetting boolSetting) {
-            boolean hovered = isHovered(mouseX, mouseY, x, y, width, 22);
-            context.fill(x, y, x + width, y + 22, hovered ? COL_BG_CARD_HOVER : COL_BG_CARD);
-            context.drawTextWithShadow(this.textRenderer, boolSetting.getName(), x + 6, y + 7, COL_TEXT_PRIMARY);
-
-            int pillW = 30;
-            int pillX = x + width - pillW - 6;
-            int pillY = y + 4;
-            boolean on = boolSetting.getValue();
-            context.fill(pillX, pillY, pillX + pillW, pillY + 14, on ? COL_ACCENT_GREEN : COL_ACCENT_RED);
-            String text = on ? "ON" : "OFF";
-            context.drawTextWithShadow(this.textRenderer, text, pillX + 6, pillY + 3, COL_TEXT_PRIMARY);
-            return 22;
+    private void renderSettingControl(DrawContext context, Setting<?> setting, int x, int y, int width, int rowH,
+                                      int mouseX, int mouseY, float dt, int clipTop, int clipBottom) {
+        boolean visible = y + rowH >= clipTop && y <= clipBottom;
+        boolean hovered = visible && isHovered(mouseX, mouseY, x, y, width, rowH)
+                && mouseY >= clipTop && mouseY <= clipBottom;
+        float h = anim(hoverAnim, setting, hovered ? 1 : 0, dt, 16);
+        int bg = a(UiDraw.lerp(COL_CARD, COL_CARD_HOVER, h));
+        if (hovered) {
+            footerText = setting.getName() + " - " + setting.getDescription();
         }
 
-        if (setting instanceof DoubleSetting doubleSetting) {
-            context.fill(x, y, x + width, y + 30, COL_BG_CARD);
-            String label = String.format(Locale.ROOT, "%s: %.1f", doubleSetting.getName(), doubleSetting.getValue());
-            context.drawTextWithShadow(this.textRenderer, label, x + 6, y + 5, COL_TEXT_PRIMARY);
+        if (setting instanceof BooleanSetting boolSetting) {
+            UiDraw.rr(context, x, y, width, rowH, 6, bg);
+            text(context, boolSetting.getName(), x + 8, y + 9, COL_TEXT);
+            float t = anim(toggleAnim, setting, boolSetting.getValue() ? 1 : 0, dt, 14);
+            switchPill(context, x + width - 32, y + (rowH - 14) / 2, 26, 14, t);
+            return;
+        }
 
-            int barX = x + 6;
-            int barY = y + 20;
-            int barW = width - 12;
-            context.fill(barX, barY, barX + barW, barY + 5, COL_BG_WINDOW);
+        if (setting instanceof DoubleSetting ds) {
+            UiDraw.rr(context, x, y, width, rowH, 6, bg);
+            text(context, ds.getName(), x + 8, y + 6, COL_TEXT);
+            String val = String.format(Locale.ROOT, "%.2f", ds.getValue());
+            if (ds.getStep() >= 0.1 - 1e-9) {
+                val = String.format(Locale.ROOT, "%.1f", ds.getValue());
+            }
+            text(context, val, x + width - 8 - this.textRenderer.getWidth(val), y + 6, COL_ACCENT_2);
 
-            double pct = (doubleSetting.getValue() - doubleSetting.getMin())
-                    / (doubleSetting.getMax() - doubleSetting.getMin());
-            pct = MathHelper.clamp(pct, 0.0, 1.0);
-            int fillW = (int) (barW * pct);
-            context.fill(barX, barY, barX + fillW, barY + 5, COL_ACCENT_GREEN);
-            return 30;
+            int barX = x + 8;
+            int barY = y + 23;
+            int barW = width - 16;
+            double range = ds.getMax() - ds.getMin();
+            float pct = (float) MathHelper.clamp((ds.getValue() - ds.getMin()) / (range <= 0 ? 1 : range), 0.0, 1.0);
+            float shown = anim(sliderAnim, setting, pct, dt, 22);
+
+            UiDraw.rr(context, barX, barY, barW, 4, 2, a(COL_CHIP));
+            int fillW = Math.max(4, (int) (barW * shown));
+            UiDraw.rr(context, barX, barY, fillW, 4, 2, a(COL_ACCENT));
+            UiDraw.gradH(context, barX + 2, barY, Math.max(1, fillW - 4), 4, a(COL_ACCENT), a(COL_ACCENT_2));
+            int kx = barX + (int) ((barW - 8) * shown);
+            boolean dragging = draggingSlider == ds;
+            UiDraw.rr(context, kx - 1, barY - 3, 10, 10, 5, a(UiDraw.alpha(COL_ACCENT_2, dragging ? 0.45f : 0.0f)));
+            UiDraw.rr(context, kx, barY - 2, 8, 8, 4, a(0xFFFFFFFF));
+            return;
         }
 
         if (setting instanceof EnumSetting<?> enumSetting) {
-            boolean hovered = isHovered(mouseX, mouseY, x, y, width, 22);
-            context.fill(x, y, x + width, y + 22, hovered ? COL_BG_CARD_HOVER : COL_BG_CARD);
-            String text = enumSetting.getName() + ": " + enumSetting.getValue().toString();
-            context.drawTextWithShadow(this.textRenderer, text, x + 6, y + 7, COL_TEXT_PRIMARY);
-            return 22;
+            UiDraw.rr(context, x, y, width, rowH, 6, bg);
+            text(context, enumSetting.getName(), x + 8, y + 9, COL_TEXT);
+            String v = enumSetting.getValue().toString();
+            int vw = this.textRenderer.getWidth(v) + 14;
+            UiDraw.rr(context, x + width - vw - 6, y + 4, vw, rowH - 8, 5, a(COL_CHIP));
+            text(context, v, x + width - vw + 1, y + 9, COL_ACCENT_2);
+            return;
         }
 
         if (setting instanceof KeybindSetting keybindSetting) {
-            boolean hovered = isHovered(mouseX, mouseY, x, y, width, 22);
-            context.fill(x, y, x + width, y + 22, hovered ? COL_BG_CARD_HOVER : COL_BG_CARD);
+            UiDraw.rr(context, x, y, width, rowH, 6, bg);
             boolean listening = (listeningKeybind == keybindSetting);
-            String keyStr = listening ? "Press key (ESC/DEL clears)..." : (keybindSetting.getName() + ": [" + keybindSetting.getKeyName() + "]");
-            int col = listening ? COL_ACCENT_GREEN : COL_TEXT_PRIMARY;
-            context.drawTextWithShadow(this.textRenderer, keyStr, x + 6, y + 7, col);
-            return 22;
+            text(context, keybindSetting.getName(), x + 8, y + 9, COL_TEXT);
+            String v = listening ? "Press key..." : keybindSetting.getKeyName();
+            int vw = this.textRenderer.getWidth(v) + 14;
+            UiDraw.rr(context, x + width - vw - 6, y + 4, vw, rowH - 8, 5, a(listening ? COL_ACCENT : COL_CHIP));
+            text(context, v, x + width - vw + 1, y + 9, listening ? COL_TEXT : COL_MUTED);
+            return;
         }
 
-        return 22;
+        UiDraw.rr(context, x, y, width, rowH, 6, bg);
     }
+
+    // ---------------------------------------------------------------- input
 
     @Override
     public boolean mouseClicked(Click click, boolean doubled) {
@@ -328,48 +436,47 @@ public class CombatClickGuiScreen extends Screen {
         int winX = getWindowX();
         int winY = getWindowY();
 
-        int searchX = winX + 115;
-        int searchY = winY + 7;
-        searchFocused = isHovered(mouseX, mouseY, searchX, searchY, 165, 18);
+        int searchX = winX + 112;
+        int searchY = winY + 8;
+        searchFocused = isHovered(mouseX, mouseY, searchX, searchY, SEARCH_W, 18);
         if (searchFocused && button == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
             searchQuery = "";
             return true;
         }
 
-        int guiKeyBtnW = 96;
-        int guiKeyBtnX = winX + winW - guiKeyBtnW - 82;
-        int guiKeyBtnY = winY + 7;
-        if (isHovered(mouseX, mouseY, guiKeyBtnX, guiKeyBtnY, guiKeyBtnW, 18) && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+        int guiKeyBtnX = winX + winW - GUI_KEY_W - RESET_W - 16;
+        int guiKeyBtnY = winY + 8;
+        if (isHovered(mouseX, mouseY, guiKeyBtnX, guiKeyBtnY, GUI_KEY_W, 18) && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
             listeningForGuiKey = !listeningForGuiKey;
             listeningKeybind = null;
             return true;
         }
 
-        int resetBtnW = 70;
-        int resetBtnX = winX + winW - resetBtnW - 8;
-        int resetBtnY = winY + 7;
-        if (isHovered(mouseX, mouseY, resetBtnX, resetBtnY, resetBtnW, 18) && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+        int resetBtnX = winX + winW - RESET_W - 8;
+        int resetBtnY = winY + 8;
+        if (isHovered(mouseX, mouseY, resetBtnX, resetBtnY, RESET_W, 18) && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
             CombatModClient.getInstance().getConfigManager().resetAllToDefaults();
             return true;
         }
 
-        int sidebarW = 92;
-        int contentTop = winY + 31;
+        int contentTop = winY + HEADER_H + 1;
+        int contentBottom = winY + winH - FOOTER_H;
+
         int catY = contentTop + 10;
         for (Category category : Category.values()) {
-            if (isHovered(mouseX, mouseY, winX + 4, catY, sidebarW - 8, 22) && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+            if (isHovered(mouseX, mouseY, winX + 8, catY, SIDEBAR_W - 16, 24) && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
                 selectedCategory = category;
                 return true;
             }
-            catY += 26;
+            catY += 28;
         }
 
-        int modListX = winX + sidebarW + 6;
-        int modListW = selectedModuleForSettings == null ? (winW - sidebarW - 12) : 165;
+        int modListX = winX + SIDEBAR_W + 10;
+        int modListW = modListWidth(winW);
         int modY = contentTop + 8;
 
         for (Module module : getFilteredModules()) {
-            if (isHovered(mouseX, mouseY, modListX, modY, modListW, 30)) {
+            if (isHovered(mouseX, mouseY, modListX, modY, modListW, MOD_H)) {
                 if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
                     module.toggle();
                     CombatModClient.getInstance().getConfigManager().save();
@@ -380,38 +487,39 @@ public class CombatClickGuiScreen extends Screen {
                     } else {
                         selectedModuleForSettings = module;
                         settingsScrollOffset = 0.0;
+                        settingsScrollTarget = 0.0;
                     }
                     listeningKeybind = null;
                     return true;
                 }
             }
-            modY += 35;
+            modY += MOD_STEP;
         }
 
         if (selectedModuleForSettings != null) {
-            int panelX = modListX + modListW + 6;
-            int panelW = (winX + winW) - panelX - 6;
+            int panelX = modListX + modListW + 8;
+            int panelW = (winX + winW) - panelX - 8;
             int panelTop = contentTop + 8;
-            int panelBottom = winY + winH - 8;
+            int panelBottom = contentBottom - 8;
 
-            int modResetW = 42;
-            int modResetX = panelX + panelW - modResetW - 4;
-            int modResetY = panelTop + 3;
+            int modResetW = 44;
+            int modResetX = panelX + panelW - modResetW - 5;
+            int modResetY = panelTop + 4;
             if (isHovered(mouseX, mouseY, modResetX, modResetY, modResetW, 16) && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
                 selectedModuleForSettings.resetSettings();
                 CombatModClient.getInstance().getConfigManager().save();
                 return true;
             }
 
-            int scissorTop = panelTop + 24;
+            int scissorTop = panelTop + 28;
             int scissorBottom = panelBottom - 4;
             if (isHovered(mouseX, mouseY, panelX, scissorTop, panelW, scissorBottom - scissorTop)) {
-                int settingY = scissorTop + 4 - (int) settingsScrollOffset;
-                int ctrlX = panelX + 6;
-                int ctrlW = panelW - 14;
+                int settingY = scissorTop + 2 - (int) settingsScrollOffset;
+                int ctrlX = panelX + 8;
+                int ctrlW = panelW - 20;
 
                 for (Setting<?> setting : selectedModuleForSettings.getSettings()) {
-                    int rowH = (setting instanceof DoubleSetting) ? 30 : 22;
+                    int rowH = rowHeight(setting);
                     if (isHovered(mouseX, mouseY, ctrlX, settingY, ctrlW, rowH)) {
                         handleSettingClick(setting, button, mouseX, ctrlX, ctrlW);
                         return true;
@@ -430,8 +538,8 @@ public class CombatClickGuiScreen extends Screen {
             CombatModClient.getInstance().getConfigManager().save();
         } else if (setting instanceof DoubleSetting doubleSetting && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
             draggingSlider = doubleSetting;
-            draggingSliderX = ctrlX + 6;
-            draggingSliderWidth = Math.max(1, ctrlW - 12);
+            draggingSliderX = ctrlX + 8;
+            draggingSliderWidth = Math.max(1, ctrlW - 16);
             updateSliderFromMouse(mouseX);
         } else if (setting instanceof EnumSetting<?> enumSetting) {
             if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
@@ -493,7 +601,7 @@ public class CombatClickGuiScreen extends Screen {
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
         if (selectedModuleForSettings != null && maxSettingsScroll > 0) {
-            settingsScrollOffset = MathHelper.clamp(settingsScrollOffset - verticalAmount * 16.0, 0.0, maxSettingsScroll);
+            settingsScrollTarget = MathHelper.clamp(settingsScrollTarget - verticalAmount * 24.0, 0.0, maxSettingsScroll);
             return true;
         }
         return super.mouseScrolled(mouseX, mouseY, horizontalAmount, verticalAmount);

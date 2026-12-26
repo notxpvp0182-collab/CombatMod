@@ -7,6 +7,8 @@ import com.combatmod.config.KeybindSetting;
 import com.combatmod.module.Category;
 import com.combatmod.module.Module;
 import com.combatmod.util.RotationUtil;
+import com.combatmod.util.RotationUtil.AimPoint;
+import com.combatmod.util.RotationUtil.AimState;
 import com.combatmod.util.TargetUtil;
 import com.combatmod.util.TargetUtil.SortPriority;
 import com.combatmod.util.TargetUtil.TargetMode;
@@ -57,6 +59,24 @@ public class AimAssistModule extends Module {
             "Smoothing",
             "Smooth interpolation factor (higher = more natural/human)",
             0.62, 0.05, 0.95, 0.02
+    ));
+
+    public final EnumSetting<AimPoint> aimPoint = addSetting(new EnumSetting<>(
+            "AimPoint",
+            "Which part of the target body to track",
+            AimPoint.UPPER_CHEST
+    ));
+
+    public final DoubleSetting prediction = addSetting(new DoubleSetting(
+            "Prediction",
+            "Lead moving targets by this many ticks (0 = off)",
+            1.0, 0.0, 4.0, 0.1
+    ));
+
+    public final BooleanSetting onlyWhileAttacking = addSetting(new BooleanSetting(
+            "OnlyWhileAttack",
+            "Only assist while the attack button is held",
+            false
     ));
 
     public final BooleanSetting adjustPitch = addSetting(new BooleanSetting(
@@ -121,6 +141,7 @@ public class AimAssistModule extends Module {
 
     private LivingEntity currentTarget;
     private LivingEntity lockedTarget;
+    private final AimState aimState = new AimState();
 
     public AimAssistModule() {
         super("AimAssist", "Humanized 360 smooth camera tracking toward valid combat targets.", Category.COMBAT);
@@ -130,6 +151,7 @@ public class AimAssistModule extends Module {
     protected void onDisable(MinecraftClient client) {
         currentTarget = null;
         lockedTarget = null;
+        aimState.reset();
     }
 
     public LivingEntity getCurrentTarget() {
@@ -235,15 +257,37 @@ public class AimAssistModule extends Module {
             }
         }
 
-        if (currentTarget != null) {
-            RotationUtil.applySmoothRotation(
-                    client.player,
-                    currentTarget,
-                    horizontalSpeed.getFloatValue(),
-                    verticalSpeed.getFloatValue(),
-                    smoothing.getFloatValue(),
-                    adjustPitch.getValue()
-            );
+    }
+
+    /** Runs every rendered frame (called from the HUD layer) for buttery-smooth camera movement. */
+    public void onFrame(MinecraftClient client, float dtSeconds) {
+        if (!isEnabled() || client.player == null || client.world == null || client.currentScreen != null) {
+            return;
         }
+        if (!client.isWindowFocused() || currentTarget == null) {
+            aimState.yawVel = 0.0f;
+            aimState.pitchVel = 0.0f;
+            return;
+        }
+        if (onlyWhileAttacking.getValue() && !client.options.attackKey.isPressed()) {
+            aimState.yawVel = 0.0f;
+            aimState.pitchVel = 0.0f;
+            return;
+        }
+        if (!currentTarget.isAlive() || currentTarget.isRemoved()) {
+            return;
+        }
+        RotationUtil.applyFrameRotation(
+                client.player,
+                currentTarget,
+                aimState,
+                dtSeconds,
+                horizontalSpeed.getFloatValue(),
+                verticalSpeed.getFloatValue(),
+                smoothing.getFloatValue(),
+                adjustPitch.getValue(),
+                aimPoint.getValue(),
+                prediction.getValue()
+        );
     }
 }

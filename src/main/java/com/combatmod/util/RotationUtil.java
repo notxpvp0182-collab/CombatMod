@@ -36,8 +36,8 @@ public final class RotationUtil {
 
     /** Per-aim-session state: rotation velocity (deg/s) and tracked target motion. */
     public static final class AimState {
-        float yawVel;
-        float pitchVel;
+        public float yawVel;
+        public float pitchVel;
         int targetId = Integer.MIN_VALUE;
         int lastAge = Integer.MIN_VALUE;
         Vec3d lastPos = Vec3d.ZERO;
